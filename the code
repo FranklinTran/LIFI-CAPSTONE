@@ -1,0 +1,480 @@
+# ============================================================
+# 1. PHOTONICS / LiFi RX DATA INTERFACE
+# ============================================================
+
+@dataclass
+class OpticalPayloadPacket:
+    """
+    Represents a payload recovered from the optical communication chain.
+
+    In a real LiFi system, this packet may be produced after:
+        - photodetection
+        - transimpedance amplification
+        - filtering / equalization
+        - clock and data recovery
+        - symbol demodulation
+        - frame synchronization
+        - FEC / CRC validation
+        - packet sequencing / reordering
+    """
+    sequence_number: int
+    start_flag: bool
+    end_flag: bool
+    payload: bytes
+
+
+def reconstruct_annexb_stream(packets: List[OpticalPayloadPacket]) -> bytes:
+    """
+    Reassembles ordered optical payload packets into a continuous Annex-B
+    H.264 bytestream.
+
+    Assumes packets are already validated and correspond to H.264 byte
+    stream fragments transported across the photonics link.
+    """
+    packets_sorted = sorted(packets, key=lambda p: p.sequence_number)
+
+    bytestream = bytearray()
+    for pkt in packets_sorted:
+        bytestream.extend(pkt.payload)
+
+    return bytes(bytestream)
+
+
+# ============================================================
+# 2. NAL PARSING
+# ============================================================
+
+@dataclass
+class NALUnit:
+    forbidden_zero_bit: int
+    nal_ref_idc: int
+    nal_unit_type: int
+    rbsp: bytes
+
+
+def find_start_codes(bytestream: bytes) -> List[int]:
+    """
+    Find Annex-B start codes in the recovered H.264 stream.
+    Supports both:
+        00 00 01
+        00 00 00 01
+    """
+    positions = []
+    i = 0
+    n = len(bytestream)
+
+    while i < n - 3:
+        if bytestream[i:i+3] == b'\x00\x00\x01':
+            positions.append(i)
+            i += 3
+        elif i < n - 4 and bytestream[i:i+4] == b'\x00\x00\x00\x01':
+            positions.append(i)
+            i += 4
+        else:
+            i += 1
+
+    return positions
+
+
+def remove_emulation_prevention_bytes(data: bytes) -> bytes:
+    """
+    Convert EBSP -> RBSP by removing emulation-prevention bytes.
+    """
+    out = bytearray()
+    i = 0
+
+    while i < len(data):
+        if i + 2 < len(data) and data[i] == 0x00 and data[i+1] == 0x00 and data[i+2] == 0x03:
+            out.extend([0x00, 0x00])
+            i += 3
+        else:
+            out.append(data[i])
+            i += 1
+
+    return bytes(out)
+
+
+def extract_nalus_annexb(bytestream: bytes) -> List[NALUnit]:
+    """
+    Extract NAL units from an Annex-B H.264 byte stream recovered from
+    the LiFi/photonics communication link.
+    """
+    starts = find_start_codes(bytestream)
+    nalus = []
+
+    if not starts:
+        return nalus
+
+    starts.append(len(bytestream))
+
+    for idx in range(len(starts) - 1):
+        start = starts[idx]
+        end = starts[idx + 1]
+
+        if bytestream[start:start+4] == b'\x00\x00\x00\x01':
+            nal_start = start + 4
+        else:
+            nal_start = start + 3
+
+        nal_data = bytestream[nal_start:end]
+        if not nal_data:
+            continue
+
+        header = nal_data[0]
+        payload = nal_data[1:]
+
+        nalus.append(
+            NALUnit(
+                forbidden_zero_bit=(header >> 7) & 0x1,
+                nal_ref_idc=(header >> 5) & 0x3,
+                nal_unit_type=header & 0x1F,
+                rbsp=remove_emulation_prevention_bytes(payload),
+            )
+        )
+
+    return nalus
+
+
+# ============================================================
+# 3. BITSTREAM READER
+# ============================================================
+
+class BitReader:
+    """
+    Simple RBSP bit reader for syntax extraction.
+    """
+    def __init__(self, data: bytes):
+        self.data = data
+        self.bit_pos = 0
+
+    def read_bit(self) -> int:
+        if self.bit_pos >= len(self.data) * 8:
+            raise EOFError("End of RBSP reached")
+
+        byte_index = self.bit_pos // 8
+        bit_index = 7 - (self.bit_pos % 8)
+        self.bit_pos += 1
+
+        return (self.data[byte_index] >> bit_index) & 1
+
+    def read_bits(self, n: int) -> int:
+        value = 0
+        for _ in range(n):
+            value = (value << 1) | self.read_bit()
+        return value
+
+    def read_ue(self) -> int:
+        """
+        Unsigned Exp-Golomb code.
+        """
+        leading_zeros = 0
+        while self.read_bit() == 0:
+            leading_zeros += 1
+
+        if leading_zeros == 0:
+            return 0
+
+        return (1 << leading_zeros) - 1 + self.read_bits(leading_zeros)
+
+    def read_se(self) -> int:
+        """
+        Signed Exp-Golomb code.
+        """
+        code_num = self.read_ue()
+        if code_num % 2 == 0:
+            return -(code_num // 2)
+        return (code_num + 1) // 2
+
+
+# ============================================================
+# 4. RESIDUAL / MOTION REPRESENTATION
+# ============================================================
+
+@dataclass
+class ResidualBlock:
+    coeffs: np.ndarray
+
+
+@dataclass
+class MotionVector:
+    dx: int
+    dy: int
+
+
+@dataclass
+class Macroblock:
+    mb_type: str
+    mv: Optional[MotionVector]
+    residual_blocks: List[ResidualBlock]
+
+
+# ============================================================
+# 5. ENTROPY DECODING
+# ============================================================
+
+def entropy_decode_residual_block(br: BitReader) -> ResidualBlock:
+    """
+    Simplified structural residual decoding stage.
+
+    In a real H.264 receiver, this stage would implement exact
+    CAVLC or CABAC parsing according to the active profile and slice syntax.
+
+    Here, the goal is to reflect the decoder stage that transforms
+    compressed syntax elements into quantized transform coefficients.
+    """
+    total_coeff = min(br.read_ue(), 16)
+
+    coeffs_1d = np.zeros(16, dtype=np.int32)
+
+    zigzag = [
+        0, 1, 4, 8,
+        5, 2, 3, 6,
+        9, 12, 13, 10,
+        7, 11, 14, 15
+    ]
+
+    for i in range(total_coeff):
+        coeffs_1d[zigzag[i]] = br.read_se()
+
+    return ResidualBlock(coeffs=coeffs_1d.reshape((4, 4)))
+
+
+def entropy_decode_macroblock(br: BitReader) -> Macroblock:
+    """
+    Simplified macroblock entropy decoding stage.
+
+    In a practical video receiver for the LiFi system, the compressed RBSP
+    recovered from the optical channel would be parsed here into:
+        - macroblock mode
+        - motion information
+        - residual coefficients
+    """
+    inter_flag = br.read_bit()
+
+    if inter_flag:
+        mv = MotionVector(dx=br.read_se(), dy=br.read_se())
+        mb_type = "INTER"
+    else:
+        mv = None
+        mb_type = "INTRA"
+
+    residual_blocks = [entropy_decode_residual_block(br) for _ in range(16)]
+
+    return Macroblock(
+        mb_type=mb_type,
+        mv=mv,
+        residual_blocks=residual_blocks
+    )
+
+
+# ============================================================
+# 6. INVERSE QUANTIZATION
+# ============================================================
+
+def inverse_quantize_block(block: ResidualBlock, qp: int) -> np.ndarray:
+    """
+    Approximate inverse quantization stage.
+
+    In the actual H.264 decoder, inverse quantization depends on:
+        - QP
+        - coefficient position
+        - scaling factors defined by the standard
+
+    This function expresses the conceptual stage where quantized residual
+    coefficients are rescaled before inverse transformation.
+    """
+    qstep = 2 ** ((qp - 4) / 6.0)
+    return np.round(block.coeffs * qstep).astype(np.int32)
+
+
+# ============================================================
+# 7. INVERSE TRANSFORMATION
+# ============================================================
+
+def inverse_transform_4x4(block_q: np.ndarray) -> np.ndarray:
+    """
+    Approximate 4x4 inverse transform stage.
+
+    In H.264, this stage reconstructs a spatial-domain residual block from
+    inverse-quantized transform coefficients.
+    """
+    T = np.array([
+        [1,  1,  1,  1],
+        [2,  1, -1, -2],
+        [1, -1, -1,  1],
+        [1, -2,  2, -1]
+    ], dtype=np.int32)
+
+    temp = T.T @ block_q @ T
+    residual = np.right_shift(temp + 32, 6)
+
+    return residual.astype(np.int32)
+
+
+# ============================================================
+# 8. MOTION COMPENSATION
+# ============================================================
+
+def clip(value: int, low: int, high: int) -> int:
+    return max(low, min(value, high))
+
+
+def get_reference_block(ref_frame: np.ndarray, x: int, y: int, size: int = 4) -> np.ndarray:
+    """
+    Extract a prediction block from a reference frame.
+    """
+    h, w = ref_frame.shape
+    block = np.zeros((size, size), dtype=np.uint8)
+
+    for r in range(size):
+        for c in range(size):
+            yy = clip(y + r, 0, h - 1)
+            xx = clip(x + c, 0, w - 1)
+            block[r, c] = ref_frame[yy, xx]
+
+    return block
+
+
+def motion_compensate_block(
+    ref_frame: np.ndarray,
+    mb_x: int,
+    mb_y: int,
+    mv: MotionVector,
+    block_index: int
+) -> np.ndarray:
+    """
+    Simplified integer-pixel motion compensation.
+
+    In the full H.264 decoder, this stage would support more advanced
+    interpolation and reference management. Here it expresses the
+    prediction principle used to reconstruct video data that has been
+    transported through the optical wireless link.
+    """
+    sub_x = (block_index % 4) * 4
+    sub_y = (block_index // 4) * 4
+
+    pred_x = mb_x * 16 + sub_x + mv.dx
+    pred_y = mb_y * 16 + sub_y + mv.dy
+
+    return get_reference_block(ref_frame, pred_x, pred_y, size=4)
+
+
+# ============================================================
+# 9. MACROBLOCK RECONSTRUCTION
+# ============================================================
+
+def reconstruct_macroblock(
+    macroblock: Macroblock,
+    ref_frame: Optional[np.ndarray],
+    mb_x: int,
+    mb_y: int,
+    qp: int
+) -> np.ndarray:
+    """
+    Reconstruct a 16x16 macroblock as:
+
+        reconstructed_block = prediction + residual
+
+    This is the stage where the compressed information recovered from the
+    photonics link becomes spatial pixel-domain image data.
+    """
+    recon_mb = np.zeros((16, 16), dtype=np.uint8)
+
+    for i, block in enumerate(macroblock.residual_blocks):
+        row = (i // 4) * 4
+        col = (i % 4) * 4
+
+        dequant = inverse_quantize_block(block, qp)
+        residual = inverse_transform_4x4(dequant)
+
+        if macroblock.mb_type == "INTER" and ref_frame is not None and macroblock.mv is not None:
+            prediction = motion_compensate_block(ref_frame, mb_x, mb_y, macroblock.mv, i).astype(np.int32)
+        else:
+            prediction = np.full((4, 4), 128, dtype=np.int32)
+
+        recon = prediction + residual
+        recon = np.clip(recon, 0, 255).astype(np.uint8)
+
+        recon_mb[row:row+4, col:col+4] = recon
+
+    return recon_mb
+
+
+# ============================================================
+# 10. SLICE-LEVEL STRUCTURE
+# ============================================================
+
+def decode_slice_rbsp(
+    rbsp: bytes,
+    ref_frame: Optional[np.ndarray],
+    qp: int,
+    width_in_mbs: int,
+    height_in_mbs: int
+) -> np.ndarray:
+    """
+    Decode one RBSP slice payload into a frame-like array.
+
+    In a photonics/LiFi system, this function represents the software stage
+    that operates after successful optical transport and packet reassembly.
+    """
+    br = BitReader(rbsp)
+    frame = np.zeros((height_in_mbs * 16, width_in_mbs * 16), dtype=np.uint8)
+
+    for mb_y in range(height_in_mbs):
+        for mb_x in range(width_in_mbs):
+            mb = entropy_decode_macroblock(br)
+            recon_mb = reconstruct_macroblock(mb, ref_frame, mb_x, mb_y, qp)
+
+            y0 = mb_y * 16
+            x0 = mb_x * 16
+            frame[y0:y0+16, x0:x0+16] = recon_mb
+
+    return frame
+
+
+# ============================================================
+# 11. PHOTONICS-TO-VIDEO DECODER PIPELINE
+# ============================================================
+
+def process_optical_video_stream(
+    optical_packets: List[OpticalPayloadPacket],
+    ref_frame: Optional[np.ndarray],
+    qp: int,
+    width_in_mbs: int,
+    height_in_mbs: int
+) -> List[np.ndarray]:
+    """
+    End-to-end structural receiver pipeline for a LiFi/photonics video system.
+
+    Pipeline:
+        optical packets
+            -> Annex-B reconstruction
+            -> NAL parsing
+            -> coded slice extraction
+            -> entropy decoding
+            -> inverse quantization
+            -> inverse transform
+            -> motion compensation
+            -> reconstructed frame blocks
+
+    Returns reconstructed frame arrays for coded slice NAL units.
+    """
+    annexb_stream = reconstruct_annexb_stream(optical_packets)
+    nal_units = extract_nalus_annexb(annexb_stream)
+
+    decoded_frames = []
+
+    for nal in nal_units:
+        # Coded slice of a non-IDR picture = 1
+        # Coded slice of an IDR picture     = 5
+        if nal.nal_unit_type in (1, 5):
+            frame = decode_slice_rbsp(
+                rbsp=nal.rbsp,
+                ref_frame=ref_frame,
+                qp=qp,
+                width_in_mbs=width_in_mbs,
+                height_in_mbs=height_in_mbs
+            )
+            decoded_frames.append(frame)
+
+    return decoded_frames
